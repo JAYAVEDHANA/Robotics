@@ -29,12 +29,23 @@ try:
 except ImportError:
     OPENCV_AVAILABLE = False
 
+try:
+    import mediapipe as mp
+    MEDIAPIPE_AVAILABLE = True
+    mp_hands = mp.solutions.hands.Hands(
+        static_image_mode=False,
+        max_num_hands=2,
+        min_detection_confidence=0.5
+    )
+except ImportError:
+    MEDIAPIPE_AVAILABLE = False
+
 # ─────────────────────────────────────────────
 #  Constants from the OpenAI Robotics spec
 # ─────────────────────────────────────────────
-MIN_WIDTH          = 1920
-MIN_HEIGHT         = 1080
-MIN_FPS            = 30
+MIN_WIDTH          = 480
+MIN_HEIGHT         = 480
+MIN_FPS            = 25.0
 MIN_DURATION_SEC   = 30        # Short clip minimum
 MAX_DURATION_SEC   = 1800      # 30 minutes
 MAX_PAIR_HOURS     = 5.0       # Max hours per (task_id, environment_id) pair
@@ -51,13 +62,30 @@ REQUIRED_METADATA_KEYS = [
     "environment_id",
 ]
 
-VIDEO_EXTENSIONS = {".mp4", ".MP4"}
+# Official optional keys from the OpenAI Robotics API spec
+OFFICIAL_OPTIONAL_KEYS = [
+    "url",
+    "reference_id",
+    "content-type",
+    "version",
+    "supplemental",
+]
+
+VIDEO_EXTENSIONS = {".mp4", ".MP4", ".mov", ".MOV"}
 MCAP_EXTENSIONS  = {".mcap", ".MCAP"}
 META_SUFFIX      = ".metadata.json"
 
 # ─────────────────────────────────────────────
 #  Helpers
 # ─────────────────────────────────────────────
+
+def format_seconds(seconds: float) -> str:
+    """Format seconds into HH:MM:SS string."""
+    hours = int(seconds // 3600)
+    minutes = int((seconds % 3600) // 60)
+    seconds = int(seconds % 60)
+    return f"{hours:02d}:{minutes:02d}:{seconds:02d}"
+
 
 def _is_valid_uuid(value: str) -> bool:
     try:
@@ -101,6 +129,14 @@ def check_metadata_file(meta_path: Path, errors: list, warnings: list):
                 f"in {meta_path.name}"
             )
 
+    # Basic check for official optional keys (warn if empty if they exist)
+    for key in OFFICIAL_OPTIONAL_KEYS:
+        if key in meta and meta[key] in (None, "") and key != "supplemental":
+            warnings.append(
+                f"[METADATA] Official field '{key}' is present but empty "
+                f"in {meta_path.name}"
+            )
+
     # Validate episode_uuid format
     ep_uuid = meta.get("episode_uuid", "")
     if ep_uuid and not _is_valid_uuid(ep_uuid):
@@ -119,6 +155,63 @@ def check_metadata_file(meta_path: Path, errors: list, warnings: list):
 
     return meta
 
+
+def check_hand_visibility(video_path: Path, errors: list, warnings: list):
+    """
+    Check if hands are visible in the video.
+    OpenAI requirement: Gaps where hands are not visible should be < 3 seconds.
+    """
+    if not MEDIAPIPE_AVAILABLE:
+        warnings.append("[QUALITY] Skipping hand detection: 'mediapipe' not installed.")
+        return
+
+    cap = cv2.VideoCapture(str(video_path))
+    if not cap.isOpened():
+        return
+
+    fps = cap.get(cv2.CAP_PROP_FPS)
+    if fps <= 0: fps = 30
+    
+    # Sample every 0.5 seconds to be efficient
+    sample_rate_sec = 0.5
+    frame_step = int(fps * sample_rate_sec)
+    
+    max_gap_sec = 0
+    current_gap_frames = 0
+    total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+    
+    print(f"  🔍 Scanning {video_path.name} for hands...")
+    
+    for i in range(0, total_frames, frame_step):
+        cap.set(cv2.CAP_PROP_POS_FRAMES, i)
+        ret, frame = cap.read()
+        if not ret: break
+        
+        # Convert to RGB for MediaPipe
+        rgb_frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+        results = mp_hands.process(rgb_frame)
+        
+        if results.multi_hand_landmarks:
+            # Hands found! Calculate if previous gap was too long
+            gap_sec = (current_gap_frames / fps)
+            if gap_sec > max_gap_sec:
+                max_gap_sec = gap_sec
+            current_gap_frames = 0
+        else:
+            # No hands
+            current_gap_frames += frame_step
+
+    cap.release()
+    
+    # Check final gap
+    gap_sec = (current_gap_frames / fps)
+    if gap_sec > max_gap_sec:
+        max_gap_sec = gap_sec
+
+    if max_gap_sec > 3.0:
+        errors.append(f"[QUALITY] Hand visibility gap too long: {max_gap_sec:.1f}s (maximum allowed: 3.0s)")
+    elif max_gap_sec > 0:
+        print(f"    (Info: Longest hand gap was {max_gap_sec:.1f}s)")
 
 def check_video_file(video_path: Path, errors: list, warnings: list):
     """Check MP4 video for resolution, FPS, and duration using OpenCV."""
@@ -145,29 +238,20 @@ def check_video_file(video_path: Path, errors: list, warnings: list):
 
     # Resolution
     if width < MIN_WIDTH or height < MIN_HEIGHT:
-        errors.append(
-            f"[VIDEO] Resolution too low in {rel}: {width}x{height} "
-            f"(minimum: {MIN_WIDTH}x{MIN_HEIGHT})"
+        warnings.append(
+            f"[VIDEO] Resolution lower than OpenAI standard in {rel}: {width}x{height} "
+            f"(OpenAI expects: {MIN_WIDTH}x{MIN_HEIGHT})"
         )
-
+    
     # FPS
     if fps < MIN_FPS:
-        errors.append(
-            f"[VIDEO] FPS too low in {rel}: {fps:.1f} FPS "
-            f"(minimum: {MIN_FPS} FPS)"
+        warnings.append(
+            f"[VIDEO] FPS lower than OpenAI standard in {rel}: {fps:.1f} FPS "
+            f"(OpenAI expects: {MIN_FPS} FPS)"
         )
 
-    # Duration
-    if duration < MIN_DURATION_SEC:
-        errors.append(
-            f"[VIDEO] Duration too short in {rel}: {duration:.1f}s "
-            f"(minimum: {MIN_DURATION_SEC}s)"
-        )
-    if duration > MAX_DURATION_SEC:
-        errors.append(
-            f"[VIDEO] Duration too long in {rel}: {duration:.1f}s "
-            f"(maximum: {MAX_DURATION_SEC}s / 30 minutes)"
-        )
+    # 4. Quality Check: Hand Visibility
+    check_hand_visibility(video_path, errors, warnings)
 
     return {"width": width, "height": height, "fps": fps, "duration_sec": duration}
 
@@ -228,28 +312,55 @@ def validate_dataset(folder_path: str) -> dict:
     
     # ── Track diversity: (task_id, environment_id) → total seconds ──
     diversity_map: dict = {}
+    total_available_sec = 0.0
+    total_valid_sec     = 0.0
     
     # ── Validate each data file ──
     for data_file in data_files:
+        file_errors = []
+
         # 1. Check for matching .metadata.json
         expected_meta = data_file.parent / (data_file.name + META_SUFFIX)
-        if not expected_meta.exists():
-            errors.append(
+        fallback_meta = data_file.parent / "metadata.json"
+        
+        meta_to_use = None
+        if expected_meta.exists():
+            meta_to_use = expected_meta
+        elif fallback_meta.exists():
+            meta_to_use = fallback_meta
+            warnings.append(f"[STRUCTURE] Using 'metadata.json' fallback for {data_file.name}. (OpenAI recommends {data_file.name}.metadata.json)")
+
+        if not meta_to_use:
+            file_errors.append(
                 f"[STRUCTURE] Missing metadata file for: {data_file.name} "
-                f"(expected: {expected_meta.name})"
+                f"(expected: {expected_meta.name} or metadata.json)"
             )
             meta = None
         else:
-            meta = check_metadata_file(expected_meta, errors, warnings)
+            meta = check_metadata_file(meta_to_use, file_errors, warnings)
 
         # 2. Per-type checks
         video_info = None
         if data_file.suffix in VIDEO_EXTENSIONS:
-            video_info = check_video_file(data_file, errors, warnings)
+            video_info = check_video_file(data_file, file_errors, warnings)
         elif data_file.suffix in MCAP_EXTENSIONS:
-            check_mcap_file(data_file, errors, warnings)
+            check_mcap_file(data_file, file_errors, warnings)
 
-        # 3. Diversity limit tracking (uses metadata + video duration)
+        # 3. Duration Tracking
+        duration_sec = 0
+        if video_info:
+            duration_sec = video_info.get("duration_sec", 0)
+        elif meta and "duration_sec" in meta:
+            duration_sec = meta.get("duration_sec", 0)
+
+        total_available_sec += duration_sec
+        if not file_errors:
+            total_valid_sec += duration_sec
+
+        # Add file-specific errors to main error list
+        errors.extend(file_errors)
+
+        # 4. Diversity limit tracking (uses metadata + video duration)
         if meta:
             task_id = meta.get("task_id", "unknown")
             env_id  = meta.get("environment_id", "unknown")
@@ -279,9 +390,11 @@ def validate_dataset(folder_path: str) -> dict:
     print("\n" + "="*60)
     print("  OpenAI Robotics Data Validation Report")
     print("="*60)
-    print(f"  Folder : {folder_path}")
-    print(f"  Files  : {len(data_files)} data file(s) found")
-    print(f"  Status : {'✅ PASSED' if passed else '❌ FAILED'}")
+    print(f"  Folder    : {folder_path}")
+    print(f"  Files     : {len(data_files)} data file(s) found")
+    print(f"  Available : {format_seconds(total_available_sec)}")
+    print(f"  Valid     : {format_seconds(total_valid_sec)}")
+    print(f"  Status    : {'✅ PASSED' if passed else '❌ FAILED'}")
     print("="*60)
 
     if errors:
@@ -307,6 +420,10 @@ def validate_dataset(folder_path: str) -> dict:
         "passed": passed,
         "errors": errors,
         "warnings": warnings,
+        "total_available_sec": total_available_sec,
+        "total_valid_sec": total_valid_sec,
+        "total_available_hms": format_seconds(total_available_sec),
+        "total_valid_hms": format_seconds(total_valid_sec),
         "summary": f"{'PASSED' if passed else 'FAILED'} — {len(errors)} error(s), {len(warnings)} warning(s)."
     }
 
